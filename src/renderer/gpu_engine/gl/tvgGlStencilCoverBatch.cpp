@@ -47,24 +47,24 @@ struct StencilCoverVertex
 static void addStencilCoverPositionLayout(GlRenderTask* task, GlStageBuffer* gpuBuffer, const RenderRegion& bbox)
 {
     float vertex[] = {
-        float(bbox.min.x), float(bbox.min.y),
-        float(bbox.min.x), float(bbox.max.y),
-        float(bbox.max.x), float(bbox.min.y),
-        float(bbox.max.x), float(bbox.min.y),
-        float(bbox.min.x), float(bbox.max.y),
-        float(bbox.max.x), float(bbox.max.y)};
+        float(bbox.xMin), float(bbox.yMin),
+        float(bbox.xMin), float(bbox.yMax),
+        float(bbox.xMax), float(bbox.yMin),
+        float(bbox.xMax), float(bbox.yMin),
+        float(bbox.xMin), float(bbox.yMax),
+        float(bbox.xMax), float(bbox.yMax)};
     task->addVertexLayout(GlVertexLayout{0, 2, 2 * sizeof(float), gpuBuffer->pushAux(vertex, sizeof(vertex)), GL_FLOAT, GL_FALSE, gpuBuffer->getAuxBufferId()});
 }
 
 static void addStencilCoverSolidLayout(GlRenderTask* task, GlStageBuffer* gpuBuffer, const RenderRegion& bbox, const RenderColor& color)
 {
     StencilCoverVertex vertex[] = {
-        {float(bbox.min.x), float(bbox.min.y), color},
-        {float(bbox.min.x), float(bbox.max.y), color},
-        {float(bbox.max.x), float(bbox.min.y), color},
-        {float(bbox.max.x), float(bbox.min.y), color},
-        {float(bbox.min.x), float(bbox.max.y), color},
-        {float(bbox.max.x), float(bbox.max.y), color}};
+        {float(bbox.xMin), float(bbox.yMin), color},
+        {float(bbox.xMin), float(bbox.yMax), color},
+        {float(bbox.xMax), float(bbox.yMin), color},
+        {float(bbox.xMax), float(bbox.yMin), color},
+        {float(bbox.xMin), float(bbox.yMax), color},
+        {float(bbox.xMax), float(bbox.yMax), color}};
     auto vertexOffset = gpuBuffer->pushAux(vertex, sizeof(vertex));
     auto auxBuffer = gpuBuffer->getAuxBufferId();
     task->addVertexLayout(GlVertexLayout{0, 2, sizeof(StencilCoverVertex), vertexOffset, GL_FLOAT, GL_FALSE, auxBuffer});
@@ -73,7 +73,7 @@ static void addStencilCoverSolidLayout(GlRenderTask* task, GlStageBuffer* gpuBuf
 
 static uint32_t* drawStencilGeometry(GlRenderTask* task, GlStageBuffer* gpuBuffer, const GlGeometryBuffer* buffer)
 {
-    auto vertexOffset = gpuBuffer->push(buffer->vertex.data, buffer->vertex.count * sizeof(float));
+    auto vertexOffset = gpuBuffer->push(buffer->vertex.data, buffer->vertex.count * sizeof(Point));
 
     uint32_t* indices = nullptr;
     auto indexOffset = gpuBuffer->reserveIndex(buffer->index.count * sizeof(uint32_t), reinterpret_cast<void**>(&indices));
@@ -164,13 +164,13 @@ GlStencilCoverBatch::Preparation GlStencilCoverBatch::prepare(GlRenderer& render
 
 bool GlStencilCoverBatch::intersects(const RenderRegion& bounds) const
 {
-    auto min = ySorted ? bounds.min.y : bounds.min.x;
-    auto max = ySorted ? bounds.max.y : bounds.max.x;
-    ARRAY_FOREACH(p, this->bounds) {
-        auto pMin = ySorted ? (*p).min.y : (*p).min.x;
-        if ((ySorted ? (*p).max.y : (*p).max.x) <= min) continue;
+    auto min = ySorted ? bounds.yMin : bounds.xMin;
+    auto max = ySorted ? bounds.yMax : bounds.xMax;
+    for (auto& p : this->bounds) {
+        auto pMin = ySorted ? p.yMin : p.xMin;
+        if ((ySorted ? p.yMax : p.xMax) <= min) continue;
         if (pMin >= max) break;
-        if ((*p).intersected(bounds)) return true;
+        if (p.intersected(bounds)) return true;
     }
 
     return false;
@@ -179,9 +179,9 @@ bool GlStencilCoverBatch::intersects(const RenderRegion& bounds) const
 void GlStencilCoverBatch::addBounds(const RenderRegion& bounds)
 {
     auto p = this->bounds.count;
-    auto min = ySorted ? bounds.min.y : bounds.min.x;
+    auto min = ySorted ? bounds.yMin : bounds.xMin;
     this->bounds.grow(1);
-    while (p > 0 && (ySorted ? this->bounds[p - 1].min.y : this->bounds[p - 1].min.x) > min) {
+    while (p > 0 && (ySorted ? this->bounds[p - 1].yMin : this->bounds[p - 1].xMin) > min) {
         this->bounds[p] = this->bounds[p - 1];
         --p;
     }
@@ -202,7 +202,7 @@ bool GlStencilCoverBatch::mergeable(const GlRenderPass* pass, GlStencilMode mode
     if (this->clipped != clipped) return false;
     if (bounds.invalid()) return false;
     if (this->bounds.count >= BATCH_REGION_MAX_COUNT) return false;
-    auto incomingVertexCount = stencilBuffer ? stencilBuffer->vertex.count / 2 : 0;
+    auto incomingVertexCount = stencilBuffer ? stencilBuffer->vertex.count : 0;
     auto incomingIndexCount = stencilBuffer ? stencilBuffer->index.count : 0;
     if (incomingVertexCount > BATCH_VERTEX_MAX_COUNT || vertexCount > BATCH_VERTEX_MAX_COUNT - incomingVertexCount) return false;
     if (incomingIndexCount > BATCH_INDEX_MAX_COUNT || indexCount > BATCH_INDEX_MAX_COUNT - incomingIndexCount) return false;
@@ -255,14 +255,14 @@ void GlStencilCoverBatch::setStencilMergeTarget(GlRenderTask* stencil, const Ren
 {
     stencilTask = stencil;
     stencilViewBounds = viewBounds;
-    vertexCount = stencilBuffer ? stencilBuffer->vertex.count / 2 : 0;
+    vertexCount = stencilBuffer ? stencilBuffer->vertex.count : 0;
     indexOffset = stencil->indexOffset;
     indexCount = stencil->indexCnt;
 }
 
 bool GlStencilCoverBatch::merge(GlRenderTask* stencil, const RenderRegion& viewBounds, const GlGeometryBuffer* stencilBuffer, uint32_t* stencilIndices)
 {
-    auto incomingVertexCount = stencilBuffer ? stencilBuffer->vertex.count / 2 : 0;
+    auto incomingVertexCount = stencilBuffer ? stencilBuffer->vertex.count : 0;
     if (!stencilTask || vertexCount == 0 || incomingVertexCount == 0) return false;
     if (!(stencilViewBounds == viewBounds)) return false;
     if (!stencilIndices) return false;
@@ -302,6 +302,7 @@ bool GlStencilCoverBatch::mergeCover(GlRenderTask* cover, const RenderRegion& vi
 
     auto dst = task->coverTasks.last();
     if (dst->program != cover->program) return false;
+    if (dst->blendMethod != cover->blendMethod) return false;
     if (!dst->bindResources.empty() || !cover->bindResources.empty()) return false;
     if (!dst->useDrawArrays || !cover->useDrawArrays) return false;
     if (dst->arrayMode != GL_TRIANGLES || cover->arrayMode != GL_TRIANGLES) return false;

@@ -24,6 +24,7 @@
 #include "tvgGlGpuBuffer.h"
 #include "tvgGlRenderTask.h"
 #include "tvgGlTessellator.h"
+#include "tvgGpuTessellator.h"
 
 /************************************************************************/
 /* GlIntersector                                                        */
@@ -31,12 +32,12 @@
 
 bool GlIntersector::intersect(const tvg::Array<tvg::RenderData>& clips, const Point& pt)
 {
-    ARRAY_FOREACH(c, clips) {
-        auto clip = static_cast<const GlShape*>(*c);
+    for (auto& c : clips) {
+        auto clip = static_cast<const GlShape*>(c);
         const auto& geometry = clip->geometry;
         if (clip->valid.fill) {
             auto p = geometry.fillWorld ? pt : pt * geometry.itransform();
-            if (!geometry.fillBBox.inside(p) || !gpuPointInEvenOddMesh(p, geometry.fill.vertex.data, geometry.fill.index.data, geometry.fill.index.count)) return false;
+            if (!geometry.fillBBox.inside(p) || !gpuPointInFillMesh(p, geometry.fill.vertex.data, geometry.fill.index.data, geometry.fill.index.count, geometry.fillRule)) return false;
         } else if (clip->valid.stroke) {
             auto p = pt * geometry.itransform();
             if (!geometry.strokeBBox.inside(p) || !gpuPointInAnyMesh(p, geometry.stroke.vertex.data, geometry.stroke.index.data, geometry.stroke.index.count)) return false;
@@ -48,7 +49,8 @@ bool GlIntersector::intersect(const tvg::Array<tvg::RenderData>& clips, const Po
 bool GlIntersector::intersect(const GlShape* shape, const RenderRegion& region)
 {
     const auto& geometry = shape->geometry;
-    auto validFill = shape->valid.fill && !geometry.fill.index.empty();
+    // the fill is tessellated regardless of its paint (clippers need it), so skip it if nothing is filled
+    auto validFill = shape->valid.fill && !geometry.fill.index.empty() && (shape->rshape->fill || shape->rshape->color.a > 0);
     auto validStroke = shape->valid.stroke && !geometry.stroke.index.empty();
     if (!validFill && !validStroke) return false;
 
@@ -59,11 +61,11 @@ bool GlIntersector::intersect(const GlShape* shape, const RenderRegion& region)
     for (int32_t y = 0; y < sizeY; y++) {
         auto py = (y % 2 == 0) ? y : sizeY - y - sizeY % 2;
         for (int32_t x = 0; x < sizeX; x++) {
-            Point pt{(float)x + region.min.x, (float)py + region.min.y};
+            Point pt{(float)x + region.xMin, (float)py + region.yMin};
             auto hit = false;
             if (validFill) {
                 auto p = geometry.fillWorld ? pt : pt * itransform;
-                hit = geometry.fillBBox.inside(p) && gpuPointInEvenOddMesh(p, geometry.fill.vertex.data, geometry.fill.index.data, geometry.fill.index.count);
+                hit = geometry.fillBBox.inside(p) && gpuPointInFillMesh(p, geometry.fill.vertex.data, geometry.fill.index.data, geometry.fill.index.count, geometry.fillRule);
             }
             if (!hit && validStroke) {
                 auto p = pt * itransform;
@@ -84,8 +86,7 @@ bool GlIntersector::intersect(const GlImage* image, const RenderRegion& region)
     Point triangle[6];
 
     for (uint32_t i = 0; i < 6; ++i) {
-        auto idx = mesh.index[i] * 4;
-        triangle[i] = Point{mesh.vertex[idx], mesh.vertex[idx + 1]};
+        triangle[i] = mesh.vertex[mesh.index[i] * 2];
     }
 
     auto sizeX = region.sw();
@@ -93,7 +94,7 @@ bool GlIntersector::intersect(const GlImage* image, const RenderRegion& region)
     for (int32_t y = 0; y < sizeY; y++) {
         auto py = (y % 2 == 0) ? y : sizeY - y - sizeY % 2;
         for (int32_t x = 0; x < sizeX; x++) {
-            Point pt{(float)x + region.min.x, (float)py + region.min.y};
+            Point pt{(float)x + region.xMin, (float)py + region.yMin};
             if (gpuPointInQuad(pt, triangle) && intersect(image->clips, pt)) return true;
         }
     }
@@ -104,33 +105,6 @@ bool GlIntersector::intersect(const GlImage* image, const RenderRegion& region)
 /* GlGeometry                                                           */
 /************************************************************************/
 
-void GlGeometry::prepare(const RenderShape& rshape)
-{
-    optPathThin = false;
-    optPathSkipFill = false;
-    optStrokePath.clear();
-
-    auto strokeWidth = rshape.strokeWidth();
-    auto localOut = (std::isfinite(strokeWidth) && !tvg::zero(strokeWidth)) ? &optStrokePath : nullptr;
-    auto path = &rshape.path;
-
-    if (rshape.trimpath()) {
-        auto& trimmedPath = RenderPath::scratch();
-        if (rshape.stroke->trim.trim(rshape.path, trimmedPath)) {
-            path = &trimmedPath;
-        } else {
-            optPath.clear();
-            return;
-        }
-    }
-
-    GpuOptimizeResult result{&optPath, localOut};
-    gpuOptimize(*path, result, matrix);
-    optPathThin = result.thin;
-    optPathSkipFill = result.skipFill;
-}
-
-
 bool GlGeometry::tesselateShape(const RenderShape& rshape, float& multiplier)
 {
     fill.clear();
@@ -139,14 +113,15 @@ bool GlGeometry::tesselateShape(const RenderShape& rshape, float& multiplier)
     convex = false;
     multiplier = 1.0f;
 
-    // `skipFill` means the path stayed thin enough that even thin fallback should not draw a fill.
-    if (optPathSkipFill) return false;
+    auto& optPath = RenderPath::scratch();
+    auto optimized = gpuOptimize(rshape, matrix, optPath, optStrokePath);
+    if (optimized == GpuOptimizeResult::SkipFill) return false;
 
     // When the CTM scales a filled path so small that its device-space
     // World:  [========]     // normal-sized filled path
     // After CTM:  [.]        // thinner than 1 px in device space
     // Visible thin fills use stroke tessellation; sub-quantum fills are skipped earlier.
-    if (optPathThin && tvg::zero(rshape.strokeWidth())) {
+    if (optimized == GpuOptimizeResult::Thin && tvg::zero(rshape.strokeWidth())) {
         if (tesselateThinFill(optPath)) {
             multiplier = MIN_GL_STROKE_ALPHA;
             fillRule = rshape.rule;
@@ -156,11 +131,10 @@ bool GlGeometry::tesselateShape(const RenderShape& rshape, float& multiplier)
     }
 
     // Handle normal shapes with more than 2 points
-    BWTessellator bwTess{&fill};
-    bwTess.tessellate(optPath);
+    auto result = gpuTessellateFill(optPath, fill.vertex, fill.index);
     fillRule = rshape.rule;
-    fillBBox = bwTess.bounds();
-    convex = bwTess.convex;
+    fillBBox = result.bounds();
+    convex = result.convex;
 
     return true;
 }
@@ -175,7 +149,7 @@ bool GlGeometry::tesselateThinFill(const RenderPath& path)
     // Thin fills borrow stroke tessellation, but the generated stroke buffer is
     // temporary. It must be moved into fill before this function returns.
     Stroker stroker(&stroke, MIN_GL_STROKE_WIDTH, StrokeCap::Butt, StrokeJoin::Bevel);
-    stroker.run(path); // path is already in world space.
+    stroker.run(path, true); // Preserve winding for thin fills.
     stroke.index.move(fill.index);
     stroke.vertex.move(fill.vertex);
     fillBBox = stroker.bounds();
@@ -206,6 +180,7 @@ bool GlGeometry::tesselateStroke(const RenderShape& rshape)
     if (gpuStrokeDash(rshape, dashed, nullptr)) stroker.run(dashed);
     else stroker.run(optStrokePath);
     strokeBBox = stroker.bounds();
+    strokeDirect = stroker.overlapFree;
     return true;
 }
 
@@ -215,7 +190,7 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     fill.clear();
     fillWorld = true;
     strokeRenderWidth = 0.0f;
-    fill.vertex.reserve(5 * 4);
+    fill.vertex.reserve(4 * 2);
     fill.index.reserve(6);
 
     auto leftTop = Point{0.f, 0.f} * matrix;
@@ -224,10 +199,8 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     auto rightBottom = Point{float(image->w), float(image->h)} * matrix;
 
     auto appendVertex = [&](const Point& pt, float u, float v) {
-        fill.vertex.push(pt.x);
-        fill.vertex.push(pt.y);
-        fill.vertex.push(u);
-        fill.vertex.push(v);
+        fill.vertex.push(pt);
+        fill.vertex.push({u, v});
     };
 
     appendVertex(leftTop, 0.f, 0.f);
@@ -243,30 +216,29 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     fill.index.push(1);
     fill.index.push(3);
 
-    fillBBox = gpuTransformBounds(RenderRegion{{0, 0}, {int32_t(image->w), int32_t(image->h)}}, matrix);
+    fillBBox = gpuTransformBounds(RenderRegion{0, 0, int32_t(image->w), int32_t(image->h)}, matrix);
 }
 
 void GlGeometry::draw(GlRenderTask* task, GlStageBuffer* gpuBuffer, RenderUpdateFlag flag) const
 {
     auto buffer = ((flag & RenderUpdateFlag::Stroke) || (flag & RenderUpdateFlag::GradientStroke)) ? &stroke : &fill;
-    auto vertexOffset = gpuBuffer->push(buffer->vertex.data, buffer->vertex.count * sizeof(float));
+    auto vertexOffset = gpuBuffer->push(buffer->vertex.data, buffer->vertex.count * sizeof(Point));
     auto indexOffset = gpuBuffer->pushIndex(buffer->index.data, buffer->index.count * sizeof(uint32_t));
     auto vertexBuffer = gpuBuffer->getBufferId();
 
     if (flag & RenderUpdateFlag::Image) {
         // image has two attribute: [pos, uv]
-        task->addVertexLayout(GlVertexLayout{0, 2, 4 * sizeof(float), vertexOffset, GL_FLOAT, GL_FALSE, vertexBuffer});
-        task->addVertexLayout(GlVertexLayout{1, 2, 4 * sizeof(float), vertexOffset + 2 * sizeof(float), GL_FLOAT, GL_FALSE, vertexBuffer});
+        task->addVertexLayout(GlVertexLayout{0, 2, 2 * sizeof(Point), vertexOffset, GL_FLOAT, GL_FALSE, vertexBuffer});
+        task->addVertexLayout(GlVertexLayout{1, 2, 2 * sizeof(Point), vertexOffset + sizeof(Point), GL_FLOAT, GL_FALSE, vertexBuffer});
     } else {
-        task->addVertexLayout(GlVertexLayout{0, 2, 2 * sizeof(float), vertexOffset, GL_FLOAT, GL_FALSE, vertexBuffer});
+        task->addVertexLayout(GlVertexLayout{0, 2, sizeof(Point), vertexOffset, GL_FLOAT, GL_FALSE, vertexBuffer});
     }
     task->setDrawRange(indexOffset, buffer->index.count);
 }
 
 GlStencilMode GlGeometry::stencilMode(RenderUpdateFlag flag) const
 {
-    if (flag & RenderUpdateFlag::Stroke) return GlStencilMode::Stroke;
-    if (flag & RenderUpdateFlag::GradientStroke) return GlStencilMode::Stroke;
+    if (flag & (RenderUpdateFlag::Stroke | RenderUpdateFlag::GradientStroke)) return strokeDirect ? GlStencilMode::None : GlStencilMode::Stroke;
     if (flag & RenderUpdateFlag::Image) return GlStencilMode::None;
 
     if (convex) return GlStencilMode::None;

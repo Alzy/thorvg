@@ -41,6 +41,7 @@ static StrictKey _rendererMtx;
 static constexpr float IDENTITY_VERTEX[] = {-1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f, -1.f};
 static constexpr uint32_t RECT_INDEX[] = {0, 1, 2, 2, 1, 3};
 static constexpr uint32_t RECT_INDEX_COUNT = sizeof(RECT_INDEX) / sizeof(RECT_INDEX[0]);
+static constexpr uint32_t MAX_PARTIAL_REGIONS = 32;  // more fragmented regions redraw their bounds instead
 
 bool GlDrawable::prepare(RenderUpdateFlag& updateFlags, const Point& viewSize, uint8_t opacity, bool clipper)
 {
@@ -88,14 +89,23 @@ static bool _packGradientBlock(float* stopInfo, float* stopPoints, float* stopCo
     return opaque;
 }
 
+static bool _sameClips(const Array<RenderData>& lhs, const Array<RenderData>& rhs)
+{
+    if (lhs.count != rhs.count) return false;
+    for (uint32_t i = 0; i < lhs.count; ++i) {
+        if (lhs[i] != rhs[i]) return false;
+    }
+    return true;
+}
+
 static bool _skipRender(const Array<RenderData>& clips)
 {
     if (clips.empty()) return false;
 
     // Clip geometries are prepared during update(), before this paint renders.
     // Clip masks are intersected, so one empty clip makes the paint invisible.
-    ARRAY_FOREACH(p, clips) {
-        auto clip = static_cast<GlShape*>(*p);
+    for (auto& p : clips) {
+        auto clip = static_cast<GlShape*>(p);
         auto flag = (clip->geometry.stroke.vertex.count > 0) ? RenderUpdateFlag::Stroke : RenderUpdateFlag::Path;
         if (!clip->geometry.drawable(flag)) return true;
     }
@@ -117,8 +127,7 @@ void GlRenderer::clearDisposes()
         mDisposed.textures.clear();
     }
 
-    ARRAY_FOREACH(p, mRenderPassStack)
-    delete (*p);
+    for (auto& p : mRenderPassStack) delete (p);
     mRenderPassStack.clear();
     mSolidBatch.clear();
     mStencilCoverBatch.clear();
@@ -131,14 +140,41 @@ void GlRenderer::flush()
 
     mRootTarget.reset();
 
-    ARRAY_FOREACH(p, mComposePool) delete(*p);
+    for (auto& p : mComposePool) delete (p);
     mComposePool.clear();
 
-    ARRAY_FOREACH(p, mBlendPool) delete(*p);
+    for (auto& p : mBlendPool) delete (p);
     mBlendPool.clear();
 
-    ARRAY_FOREACH(p, mComposeStack) delete(*p);
+    for (auto& p : mComposeStack) delete (p);
     mComposeStack.clear();
+}
+
+
+// report the previous and the current regions of the drawable for partial rendering,
+// retained pixels are reported only when their visible region changed
+void GlRenderer::dirty(GlDrawable* drawable, bool visible, bool retained)
+{
+    RenderRegion box{};
+    if (visible) {
+        box = drawable->geometry.bounds();
+        box.intersect(drawable->geometry.viewport);
+    }
+    if (retained && box == drawable->box) return;
+    if (!mDirtyRegion.deactivated()) mDirtyRegion.add(drawable->box, box);
+    drawable->box = box;
+}
+
+
+// partial rendering skips drawables outside of the redrawn regions
+bool GlRenderer::culled(const RenderRegion& box)
+{
+    if (!mPartialDraw) return false;
+    if (!mRenderBounds.intersected(box)) return true;
+    for (const auto& region : mRenderRegions) {
+        if (region.intersected(box)) return false;
+    }
+    return true;
 }
 
 
@@ -171,7 +207,7 @@ GlRenderer::~GlRenderer()
     flush();
     textures.clear();
 
-    ARRAY_FOREACH(p, mPrograms) delete(*p);
+    for (auto& p : mPrograms) delete (p);
 
     _rendererMtx.lock();
     --_rendererCnt;
@@ -184,22 +220,22 @@ void GlRenderer::initShaders()
     mPrograms.reserve((int)RT_None);
 
 #if 1  //for optimization
-    #define LINEAR_TOTAL_LENGTH 2819
+    #define LINEAR_TOTAL_LENGTH 2820
     #define RADIAL_TOTAL_LENGTH 5301
-    #define CONIC_TOTAL_LENGTH 3072
+    #define CONIC_TOTAL_LENGTH 3069
     #define BLEND_TOTAL_LENGTH 7567
 #else
     #define COMMON_TOTAL_LENGTH strlen(STR_GRADIENT_FRAG_COMMON_VARIABLES) + strlen(STR_GRADIENT_FRAG_COMMON_FUNCTIONS) + 1
-    #define LINEAR_TOTAL_LENGTH strlen(STR_LINEAR_GRADIENT_VARIABLES) + strlen(STR_LINEAR_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
-    #define RADIAL_TOTAL_LENGTH strlen(STR_RADIAL_GRADIENT_VARIABLES) + strlen(STR_RADIAL_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
-    #define CONIC_TOTAL_LENGTH strlen(STR_CONIC_GRADIENT_VARIABLES) + strlen(STR_CONIC_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
-    #define BLEND_TOTAL_LENGTH strlen(STR_GRADIENT_FRAG_COMMON_VARIABLES) + strlen(STR_RADIAL_GRADIENT_VARIABLES) + strlen(STR_GRADIENT_FRAG_COMMON_FUNCTIONS) + strlen(STR_RADIAL_GRADIENT_FUNCTIONS) + strlen(BLEND_SHAPE_GRADIENT_FRAG_HEADER) + strlen(BLEND_FRAG_LUM_HELPER) + strlen(BLEND_FRAG_SAT_HELPER) + strlen(COLOR_BURN_BLEND_FRAG) + 1
+    #define LINEAR_TOTAL_LENGTH strlen(STR_LINEAR_GRADIENT_BLOCK) + strlen(STR_LINEAR_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
+    #define RADIAL_TOTAL_LENGTH strlen(STR_RADIAL_GRADIENT_BLOCK) + strlen(STR_RADIAL_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
+    #define CONIC_TOTAL_LENGTH strlen(STR_CONIC_GRADIENT_BLOCK) + strlen(STR_CONIC_GRADIENT_FUNCTIONS) + strlen(STR_GRADIENT_MAIN) + COMMON_TOTAL_LENGTH
+    #define BLEND_TOTAL_LENGTH strlen(STR_GRADIENT_FRAG_COMMON_VARIABLES) + strlen(STR_RADIAL_GRADIENT_BLOCK) + strlen(STR_GRADIENT_FRAG_COMMON_FUNCTIONS) + strlen(STR_RADIAL_GRADIENT_FUNCTIONS) + strlen(BLEND_SHAPE_GRADIENT_FRAG_HEADER) + strlen(BLEND_FRAG_LUM_HELPER) + strlen(BLEND_FRAG_SAT_HELPER) + strlen(COLOR_BURN_BLEND_FRAG) + 1
 #endif
 
     char linearGradientFragShader[LINEAR_TOTAL_LENGTH];
     snprintf(linearGradientFragShader, LINEAR_TOTAL_LENGTH, "%s%s%s%s%s",
         STR_GRADIENT_FRAG_COMMON_VARIABLES,
-        STR_LINEAR_GRADIENT_VARIABLES,
+        STR_LINEAR_GRADIENT_BLOCK,
         STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
         STR_LINEAR_GRADIENT_FUNCTIONS,
         STR_GRADIENT_MAIN
@@ -208,7 +244,7 @@ void GlRenderer::initShaders()
     char radialGradientFragShader[RADIAL_TOTAL_LENGTH];
     snprintf(radialGradientFragShader, RADIAL_TOTAL_LENGTH, "%s%s%s%s%s",
         STR_GRADIENT_FRAG_COMMON_VARIABLES,
-        STR_RADIAL_GRADIENT_VARIABLES,
+        STR_RADIAL_GRADIENT_BLOCK,
         STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
         STR_RADIAL_GRADIENT_FUNCTIONS,
         STR_GRADIENT_MAIN
@@ -217,16 +253,16 @@ void GlRenderer::initShaders()
     char conicGradientFragShader[CONIC_TOTAL_LENGTH];
     snprintf(conicGradientFragShader, CONIC_TOTAL_LENGTH, "%s%s%s%s%s",
         STR_GRADIENT_FRAG_COMMON_VARIABLES,
-        STR_CONIC_GRADIENT_VARIABLES,
+        STR_CONIC_GRADIENT_BLOCK,
         STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
         STR_CONIC_GRADIENT_FUNCTIONS,
         STR_GRADIENT_MAIN
     );
 
     mPrograms.push(new GlProgram(COLOR_VERT_SHADER, COLOR_FRAG_SHADER));
-    mPrograms.push(new GlProgram(GRADIENT_VERT_SHADER, linearGradientFragShader));
-    mPrograms.push(new GlProgram(GRADIENT_VERT_SHADER, radialGradientFragShader));
-    mPrograms.push(new GlProgram(GRADIENT_VERT_SHADER, conicGradientFragShader));
+    mPrograms.push(new GlProgram(STR_GRADIENT_VERT_BODY, linearGradientFragShader, STR_LINEAR_GRADIENT_BLOCK));
+    mPrograms.push(new GlProgram(STR_GRADIENT_VERT_BODY, radialGradientFragShader, STR_RADIAL_GRADIENT_BLOCK));
+    mPrograms.push(new GlProgram(STR_GRADIENT_VERT_BODY, conicGradientFragShader, STR_CONIC_GRADIENT_BLOCK));
     mPrograms.push(new GlProgram(IMAGE_VERT_SHADER, IMAGE_FRAG_SHADER));
 
     // compose Renderer
@@ -247,7 +283,7 @@ void GlRenderer::initShaders()
     // blit Renderer
     mPrograms.push(new GlProgram(BLIT_VERT_SHADER, BLIT_FRAG_SHADER));
 
-    // blend programs: image, scene, solid shape, and three gradient types (17 each)
+    // Reserve custom blend programs for each source.
     while (mPrograms.count < static_cast<uint32_t>(RT_None)) mPrograms.push(nullptr);
 }
 
@@ -259,7 +295,7 @@ RenderRegion GlRenderer::viewportRegion(const RenderRegion& vp, const RenderRegi
     auto h = bbox.sh();
     auto yGl = vp.sh() - y - h;
 
-    return {{x, yGl}, {x + w, yGl + h}};
+    return {x, yGl, x + w, yGl + h};
 }
 
 static Matrix _viewMatrix(const GlGeometry& geometry, const Matrix& viewMatrix, RenderUpdateFlag flag)
@@ -270,11 +306,16 @@ static Matrix _viewMatrix(const GlGeometry& geometry, const Matrix& viewMatrix, 
     return viewMatrix;
 }
 
+static bool _nativeBlend(BlendMethod method)
+{
+    return method == BlendMethod::Normal || method == BlendMethod::Screen || method == BlendMethod::Exclusion || method == BlendMethod::Add;
+}
+
 GlRenderTask* GlRenderer::createPrimitiveTask(RenderTypes type, BlendSource source, const RenderRegion& viewRegion, GlRenderTarget*& dstCopyFbo)
 {
     dstCopyFbo = nullptr;
 
-    if (mBlendMethod == BlendMethod::Normal) return new GlRenderTask(mPrograms[type]);
+    if (_nativeBlend(mBlendMethod)) return new GlRenderTask(mPrograms[type], mBlendMethod);
 
     if (mBlendPool.empty()) mBlendPool.push(new GlRenderTargetPool(surface.w, surface.h, mStateCache));
 #if defined(THORVG_GL_TARGET_GL)
@@ -326,7 +367,7 @@ void GlRenderer::drawPrimitive(GlShape& shape, const RenderColor& c, RenderUpdat
     auto viewRegion = viewportRegion(vp, bbox);
     auto stencilMode = shape.geometry.stencilMode(flag);
 
-    if (!stroke && !blendShape && stencilMode == GlStencilMode::None && shape.clips.empty()) {
+    if (!stroke && _nativeBlend(mBlendMethod) && stencilMode == GlStencilMode::None && shape.clips.empty()) {
         mSolidBatch.draw(*this, shape, c, depth, viewRegion, viewportRegion(vp, viewBounds));
         return;
     }
@@ -350,7 +391,9 @@ void GlRenderer::drawPrimitive(GlShape& shape, const RenderColor& c, RenderUpdat
     }
     RenderColor color = {c.r, c.g, c.b, a};
 
-    if (stroke && (blendShape || a == 255)) {
+    // A copied destination can be overwritten repeatedly. Native blending
+    // must keep stencil coverage even for opaque, overlapping strokes.
+    if (stroke && (dstCopyFbo || (!blendShape && a == 255))) {
         stencilMode = GlStencilMode::None;
     }
 
@@ -426,13 +469,12 @@ void GlRenderer::drawPrimitive(GlShape& shape, const Fill* fill, RenderUpdateFla
 
     task->setViewport(viewRegion);
 
-    // transform buffer (inverse fill-space transform)
     float invMat3[GL_MAT3_STD140_SIZE];
     Matrix inv;
     inverse(&fill->transform(), &inv);
     if (!(flag & RenderUpdateFlag::GradientStroke)) {
         // World-space meshes need inverse model before gradient lookup. Local
-        // gradient strokes already pass local positions to TransformInfo.
+        // gradient strokes already pass local positions to the shader.
         Matrix invShape;
         inverse(&shape.geometry.matrix, &invShape);
         inv = inv * invShape;
@@ -440,29 +482,16 @@ void GlRenderer::drawPrimitive(GlShape& shape, const Fill* fill, RenderUpdateFla
     if (conic) inv = tvg::gpuConicTransform({x, y}, angle) * inv;
     getMatrix3Std140(inv, invMat3);
 
-    float transformInfo[GL_MAT3_STD140_SIZE];
-    memcpy(transformInfo, invMat3, GL_MAT3_STD140_BYTES);
-    auto transformOffset = mGpuBuffer.push(transformInfo, sizeof(transformInfo), true);
-
-    task->addBindResource(GlBindingResource{
-        0,
-        GlShaderUniformBlock::TransformInfo,
-        mGpuBuffer.getBufferId(),
-        transformOffset,
-        sizeof(transformInfo),
-    });
-
     auto alpha = shape.opacity / 255.f;
 
     if (flag & RenderUpdateFlag::GradientStroke) {
         auto strokeWidth = shape.geometry.strokeRenderWidth;
         if (strokeWidth < MIN_GL_STROKE_WIDTH) {
-            alpha = strokeWidth / MIN_GL_STROKE_WIDTH;
+            alpha *= strokeWidth / MIN_GL_STROKE_WIDTH;
         }
     }
 
-    // gradient block
-    GlBindingResource gradientBinding{};
+    uint32_t gradientOffset, gradientSize;
     bool opaque;
 
     if (type == Type::LinearGradient) {
@@ -471,21 +500,11 @@ void GlRenderer::drawPrimitive(GlShape& shape, const Fill* fill, RenderUpdateFla
         GlLinearGradientBlock gradientBlock;
         opaque = _packGradientBlock(gradientBlock.nStops, gradientBlock.stopPoints, gradientBlock.stopColors, stops, stopCnt, fill->spread(), alpha);
 
-        float x1, x2, y1, y2;
-        linearFill->linear(&x1, &y1, &x2, &y2);
+        linearFill->linear(&gradientBlock.startPos[0], &gradientBlock.startPos[1], &gradientBlock.endPos[0], &gradientBlock.endPos[1]);
+        memcpy(gradientBlock.invTransform, invMat3, sizeof(invMat3));
 
-        gradientBlock.startPos[0] = x1;
-        gradientBlock.startPos[1] = y1;
-        gradientBlock.stopPos[0] = x2;
-        gradientBlock.stopPos[1] = y2;
-
-        gradientBinding = GlBindingResource{
-            2,
-            GlShaderUniformBlock::GradientInfo,
-            mGpuBuffer.getBufferId(),
-            mGpuBuffer.push(&gradientBlock, sizeof(GlLinearGradientBlock), true),
-            sizeof(GlLinearGradientBlock),
-        };
+        gradientSize = sizeof(gradientBlock);
+        gradientOffset = mGpuBuffer.push(&gradientBlock, gradientSize, true);
     } else if (radial) {
         GlRadialGradientBlock gradientBlock;
         opaque = _packGradientBlock(gradientBlock.nStops, gradientBlock.stopPoints, gradientBlock.stopColors, stops, stopCnt, fill->spread(), alpha);
@@ -496,34 +515,30 @@ void GlRenderer::drawPrimitive(GlShape& shape, const Fill* fill, RenderUpdateFla
         gradientBlock.centerPos[3] = y;
         gradientBlock.radius[0] = fr;
         gradientBlock.radius[1] = r;
+        memcpy(gradientBlock.invTransform, invMat3, sizeof(invMat3));
 
-        gradientBinding = GlBindingResource{
-            2,
-            GlShaderUniformBlock::GradientInfo,
-            mGpuBuffer.getBufferId(),
-            mGpuBuffer.push(&gradientBlock, sizeof(GlRadialGradientBlock), true),
-            sizeof(GlRadialGradientBlock),
-        };
+        gradientSize = sizeof(gradientBlock);
+        gradientOffset = mGpuBuffer.push(&gradientBlock, gradientSize, true);
     } else {
         GlConicGradientBlock gradientBlock;
         opaque = _packGradientBlock(gradientBlock.nStops, gradientBlock.stopPoints, gradientBlock.stopColors, stops, stopCnt, FillSpread::Pad, alpha);
+        memcpy(gradientBlock.invTransform, invMat3, sizeof(invMat3));
 
-        gradientBinding = GlBindingResource{
-            2,
-            GlShaderUniformBlock::GradientInfo,
-            mGpuBuffer.getBufferId(),
-            mGpuBuffer.push(&gradientBlock, sizeof(GlConicGradientBlock), true),
-            sizeof(GlConicGradientBlock),
-        };
+        gradientSize = sizeof(gradientBlock);
+        gradientOffset = mGpuBuffer.push(&gradientBlock, gradientSize, true);
     }
 
-    task->addBindResource(gradientBinding);
-
-    // TransformInfo uses slot 0 and GradientInfo uses slot 2, so BlendRegion moves to 3.
+    task->addBindResource(GlBindingResource{
+        2,
+        GlShaderUniformBlock::GradientInfo,
+        mGpuBuffer.getBufferId(),
+        gradientOffset,
+        gradientSize,
+    });
     bindBlendTarget(task, dstCopyFbo, viewRegion, 3);
 
     auto stencilMode = shape.geometry.stencilMode(flag);
-    if (stroke && (mBlendMethod != BlendMethod::Normal || opaque)) stencilMode = GlStencilMode::None;
+    if (stroke && (dstCopyFbo || (mBlendMethod == BlendMethod::Normal && opaque))) stencilMode = GlStencilMode::None;
     auto preparation = mStencilCoverBatch.prepare(*this, task, shape, flag, stencilMode, nullptr, viewBounds);
 
     mStencilCoverBatch.draw(currentPass(), task, preparation);
@@ -564,6 +579,10 @@ void GlRenderer::drawClip(Array<RenderData>& clips, const RenderRegion& viewBoun
         shape->geometry.draw(clipTask, &mGpuBuffer, flag);
 
         auto clipBounds = shape->geometry.bounds();
+        if (restoreBounds || mPartialDraw) {
+            shape->box = clipBounds;
+            shape->box.intersect(shape->geometry.viewport);
+        }
         clipBounds.intersect(viewBounds);
         clipTask->setViewport(viewportRegion(passViewport, clipBounds));
 
@@ -588,12 +607,10 @@ GlRenderPass* GlRenderer::currentPass()
 
 bool GlRenderer::beginComplexBlending(const RenderRegion& vp, RenderRegion bounds)
 {
-    if (vp.invalid()) return false;
+    if (_nativeBlend(mBlendMethod) || vp.invalid()) return false;
 
     bounds.intersect(vp);
     if (bounds.invalid()) return false;
-
-    if (mBlendMethod == BlendMethod::Normal) return false;
 
     if (mBlendPool.empty()) mBlendPool.push(new GlRenderTargetPool(surface.w, surface.h, mStateCache));
 
@@ -621,7 +638,7 @@ void GlRenderer::endBlendingCompose(GlRenderTask* stencilTask)
 
     auto x = vp.sx();
     auto y = currentPass()->getViewport().sh() - vp.sy() - vp.sh();
-    stencilTask->setViewport({{x, y}, {x + vp.sw(), y + vp.sh()}});
+    stencilTask->setViewport({x, y, x + vp.sw(), y + vp.sh()});
 
     stencilTask->setDrawDepth(currentPass()->nextDrawDepth());
     stencilTask->setViewMatrix(currentPass()->getViewMatrix());
@@ -655,10 +672,8 @@ void GlRenderer::endBlendingCompose(GlRenderTask* stencilTask)
 GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
 {
     // custom blend shaders
-    static const char* shaderFunc[17] {
-        NORMAL_BLEND_FRAG,
+    static const char* shaderFunc[BlendShaderCount] {
         MULTIPLY_BLEND_FRAG,
-        SCREEN_BLEND_FRAG,
         OVERLAY_BLEND_FRAG,
         DARKEN_BLEND_FRAG,
         LIGHTEN_BLEND_FRAG,
@@ -667,25 +682,15 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
         HARD_LIGHT_BLEND_FRAG,
         SOFT_LIGHT_BLEND_FRAG,
         DIFFERENCE_BLEND_FRAG,
-        EXCLUSION_BLEND_FRAG,
         HUE_BLEND_FRAG,
         SATURATION_BLEND_FRAG,
         COLOR_BLEND_FRAG,
-        LUMINOSITY_BLEND_FRAG,
-        ADD_BLEND_FRAG
+        LUMINOSITY_BLEND_FRAG
     };
 
-    uint32_t methodInd = (uint32_t)method;
-    uint32_t shaderInd = methodInd;
-
-    switch (source) {
-        case BlendSource::Scene: shaderInd += (uint32_t)RT_Blend_Scene_Normal; break;
-        case BlendSource::Image: shaderInd += (uint32_t)RT_Blend_Image_Normal; break;
-        case BlendSource::Solid: shaderInd += (uint32_t)RT_ShapeBlend_Solid_Normal; break;
-        case BlendSource::LinearGradient: shaderInd += (uint32_t)RT_ShapeBlend_Linear_Normal; break;
-        case BlendSource::RadialGradient: shaderInd += (uint32_t)RT_ShapeBlend_Radial_Normal; break;
-        case BlendSource::ConicGradient: shaderInd += (uint32_t)RT_ShapeBlend_Conic_Normal; break;
-    }
+    // Native Normal, Screen, Exclusion and Add have no custom shader slots.
+    uint32_t methodInd = (uint32_t)method - 1 - (method > BlendMethod::Screen) - (method > BlendMethod::Exclusion);
+    uint32_t shaderInd = RT_Blend + (uint32_t)source * BlendShaderCount + methodInd;
 
     if (mPrograms[shaderInd]) return mPrograms[shaderInd];
 
@@ -709,7 +714,8 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
         return mPrograms[shaderInd];
     }
 
-    vertShader = (source == BlendSource::Solid) ? COLOR_VERT_SHADER : GRADIENT_VERT_SHADER;
+    vertShader = COLOR_VERT_SHADER;
+    const char* gradientUniforms = "";
     switch (source) {
         case BlendSource::Solid:
             snprintf(fragShader, BLEND_TOTAL_LENGTH, "%s%s%s%s",
@@ -719,9 +725,11 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
                      shaderFunc[methodInd]);
             break;
         case BlendSource::LinearGradient:
+            vertShader = STR_GRADIENT_VERT_BODY;
+            gradientUniforms = STR_LINEAR_GRADIENT_BLOCK;
             snprintf(fragShader, BLEND_TOTAL_LENGTH, "%s%s%s%s%s%s%s%s",
                      STR_GRADIENT_FRAG_COMMON_VARIABLES,
-                     STR_LINEAR_GRADIENT_VARIABLES,
+                     gradientUniforms,
                      STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
                      STR_LINEAR_GRADIENT_FUNCTIONS,
                      BLEND_SHAPE_GRADIENT_FRAG_HEADER,
@@ -730,9 +738,11 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
                      shaderFunc[methodInd]);
             break;
         case BlendSource::RadialGradient:
+            vertShader = STR_GRADIENT_VERT_BODY;
+            gradientUniforms = STR_RADIAL_GRADIENT_BLOCK;
             snprintf(fragShader, BLEND_TOTAL_LENGTH, "%s%s%s%s%s%s%s%s",
                      STR_GRADIENT_FRAG_COMMON_VARIABLES,
-                     STR_RADIAL_GRADIENT_VARIABLES,
+                     gradientUniforms,
                      STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
                      STR_RADIAL_GRADIENT_FUNCTIONS,
                      BLEND_SHAPE_GRADIENT_FRAG_HEADER,
@@ -741,9 +751,11 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
                      shaderFunc[methodInd]);
             break;
         case BlendSource::ConicGradient:
+            vertShader = STR_GRADIENT_VERT_BODY;
+            gradientUniforms = STR_CONIC_GRADIENT_BLOCK;
             snprintf(fragShader, BLEND_TOTAL_LENGTH, "%s%s%s%s%s%s%s%s",
                      STR_GRADIENT_FRAG_COMMON_VARIABLES,
-                     STR_CONIC_GRADIENT_VARIABLES,
+                     gradientUniforms,
                      STR_GRADIENT_FRAG_COMMON_FUNCTIONS,
                      STR_CONIC_GRADIENT_FUNCTIONS,
                      BLEND_SHAPE_GRADIENT_FRAG_HEADER,
@@ -756,14 +768,14 @@ GlProgram* GlRenderer::getBlendProgram(BlendMethod method, BlendSource source)
             break;
     }
 
-    mPrograms[shaderInd] = new GlProgram(vertShader, fragShader);
+    mPrograms[shaderInd] = new GlProgram(vertShader, fragShader, gradientUniforms);
     return mPrograms[shaderInd];
 }
 
 
 void GlRenderer::prepareBlitTask(GlBlitTask* task)
 {
-    prepareCmpTask(task, {{0, 0}, {int32_t(surface.w), int32_t(surface.h)}}, surface.w, surface.h);
+    prepareCmpTask(task, {0, 0, int32_t(surface.w), int32_t(surface.h)}, surface.w, surface.h);
     task->addBindResource(GlBindingResource{0, task->colorTex, GlShaderUniform::SourceTexture});
 }
 
@@ -810,7 +822,7 @@ void GlRenderer::prepareCmpTask(GlRenderTask* task, const RenderRegion& vp, uint
     task->addVertexLayout(GlVertexLayout{1, 2, 4 * sizeof(float), vertexOffset + 2 * sizeof(float), GL_FLOAT, GL_FALSE, mGpuBuffer.getBufferId()});
     task->setDrawRange(indexOffset, RECT_INDEX_COUNT);
     y = (passVp.sh() - y - h);
-    task->setViewport({{x, y}, {x + w, y + h}});
+    task->setViewport({x, y, x + w, y + h});
 }
 
 
@@ -881,7 +893,7 @@ void GlRenderer::endRenderPass(RenderCompositor* cmp)
         }
         delete(selfPass);
         delete(maskPass);
-    } else if (glCmp->blendMethod != BlendMethod::Normal) {
+    } else if (!_nativeBlend(glCmp->blendMethod)) {
         auto renderPass = mRenderPassStack.pick();
         if (!renderPass->isEmpty()) {
             if (mBlendPool.count < 1) mBlendPool.push(new GlRenderTargetPool(surface.w, surface.h, mStateCache));
@@ -923,6 +935,7 @@ void GlRenderer::endRenderPass(RenderCompositor* cmp)
         auto renderPass = mRenderPassStack.pick();
         if (!renderPass->isEmpty()) {
             auto task = renderPass->endRenderPass<GlDrawBlitTask>(mPrograms[RT_Image], currentPass()->getFboId());
+            task->blendMethod = glCmp->blendMethod;
             task->setRenderSize(glCmp->bbox.w(), glCmp->bbox.h());
             prepareCmpTask(task, glCmp->bbox, renderPass->getFboWidth(), renderPass->getFboHeight());
             task->setDrawDepth(currentPass()->nextDrawDepth());
@@ -957,6 +970,7 @@ bool GlRenderer::clear()
     if (mRootTarget.invalid()) return false;
 
     mClearBuffer = true;
+    mFullDraw = true;
     return true;
 }
 
@@ -991,9 +1005,12 @@ Result GlRenderer::target(void* display, void* surface, void* context, int32_t i
     // reused by the new context, so do not carry any binding assumptions over.
     mStateCache.invalidate();
 
-    mRootTarget.viewport = {{0, 0}, {int32_t(this->surface.w), int32_t(this->surface.h)}};
+    mRootTarget.viewport = {0, 0, int32_t(this->surface.w), int32_t(this->surface.h)};
     mRootTarget.init(mStateCache, this->surface.w, this->surface.h, mTargetFboId);
     mStateCache.invalidate();
+
+    mDirtyRegion.init(w, h);
+    mFullDraw = true;
 
     return ret ? Result::Success : Result::InsufficientCondition;
 }
@@ -1015,8 +1032,6 @@ bool GlRenderer::sync()
     // Applications sharing the context must reset any other OpenGL state that
     // can affect rendering before calling sync().
 
-    // Blend function for straight alpha
-    mStateCache.blendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     mStateCache.enable(GL_BLEND);
     mStateCache.enable(GL_SCISSOR_TEST);
     GL_CHECK(glCullFace(GL_FRONT_AND_BACK));
@@ -1029,7 +1044,8 @@ bool GlRenderer::sync()
     prepareBlitTask(task);
 
     task->clearBuffer = mClearBuffer;
-    task->targetViewport = {{0, 0}, {int32_t(surface.w), int32_t(surface.h)}};
+    task->partial = mPartialDraw ? &mRenderRegions : nullptr;
+    task->targetViewport = {0, 0, int32_t(surface.w), int32_t(surface.h)};
 
     if (mGpuBuffer.flushToGPU(mStateCache)) {
         mGpuBuffer.bind(mStateCache);
@@ -1061,9 +1077,7 @@ bool GlRenderer::bounds(RenderData data, Point* pt4, const Matrix& m)
 
     tvg::BBox bbox;
     bbox.init();
-    auto& vertexes = shape->geometry.stroke.vertex;
-    for (uint32_t i = 0; i < vertexes.count / 2; i++) {
-        Point vert = {vertexes[i * 2 + 0], vertexes[i * 2 + 1]};
+    for (auto vert : shape->geometry.stroke.vertex) {
         vert *= m;
         bbox = {min(bbox.min, vert), max(bbox.max, vert)};
     }
@@ -1091,22 +1105,51 @@ bool GlRenderer::preRender()
     if (mPrograms.empty()) initShaders();
     mRenderPassStack.push(new GlRenderPass(&mRootTarget));
 
+    mRenderBounds = mRootTarget.viewport;
+    mRenderRegions.clear();
+    restoreBounds = mFullDraw && !mClearBuffer;
+    mPartialDraw = !mFullDraw && !mDirtyRegion.deactivated();
+
+    if (mPartialDraw) {
+        mDirtyRegion.commit();
+        mRenderBounds = {INT32_MAX, INT32_MAX, 0, 0};
+        for (int idx = 0; idx < RenderDirtyRegion::PARTITIONING; ++idx) {
+            for (const auto& region : mDirtyRegion.get(idx)) {
+                mRenderRegions.push(region);
+                mRenderBounds.add(region);
+            }
+        }
+        // blended scenes composite without the depth test and would leak into the gaps between the regions
+        if (mRenderRegions.count > MAX_PARTIAL_REGIONS || mBlended) {
+            mRenderRegions.clear();
+            if (mRenderBounds.valid()) mRenderRegions.push(mRenderBounds);
+        }
+    }
+    mBlended = false;
+
     return true;
 }
 
 
 bool GlRenderer::postRender()
 {
+    mDirtyRegion.clear();
+    // Remember explicit clears so the next update can skip damage collection.
+    mFullDraw = mClearBuffer;
+
     return true;
 }
 
 
-RenderCompositor* GlRenderer::target(const RenderRegion& region, TVG_UNUSED ColorSpace cs, TVG_UNUSED CompositionFlag flags)
+RenderCompositor* GlRenderer::target(const RenderRegion& region, TVG_UNUSED ColorSpace cs, CompositionFlag flags)
 {
+    if (flags & CompositionFlag::Blending) mBlended = true;
+
     auto vp = region;
     if (currentPass()->isEmpty()) return nullptr;
 
     vp.intersect(currentPass()->getViewport());
+    if (mPartialDraw) vp.intersect(mRenderBounds);
 
     mComposeStack.push(new GlCompositor(vp, flags));
     return mComposeStack.last();
@@ -1203,6 +1246,13 @@ bool GlRenderer::renderImage(void* data)
     if (!image) return false;
 
     if (currentPass()->isEmpty()) return true;
+    if (mPartialDraw || restoreBounds) {
+        if (restoreBounds || image->box == image->geometry.viewport) {
+            image->box = image->geometry.bounds();
+            image->box.intersect(image->geometry.viewport);
+        }
+        if (culled(image->box)) return true;
+    }
 
     auto vp = currentPass()->getViewport();
     auto bbox = image->geometry.viewport;
@@ -1213,7 +1263,8 @@ bool GlRenderer::renderImage(void* data)
 
     auto drawDepth = currentPass()->nextDrawDepth();
 
-    if (currentPass()->fbo == &mRootTarget && mBlendMethod == BlendMethod::Normal && image->clips.empty() && image->geometry.viewport == vp) {
+    auto nativeBlend = _nativeBlend(mBlendMethod);
+    if (currentPass()->fbo == &mRootTarget && nativeBlend && image->clips.empty() && image->geometry.viewport == vp) {
         auto viewRegion = viewportRegion(vp, bbox);
         mSolidBatch.draw(*this, *image, drawDepth, viewRegion, viewRegion);
         return true;
@@ -1221,7 +1272,7 @@ bool GlRenderer::renderImage(void* data)
 
     if (!image->clips.empty()) drawClip(image->clips, bbox);
 
-    auto task = new GlRenderTask(mPrograms[RT_Image]);
+    auto task = new GlRenderTask(mPrograms[RT_Image], nativeBlend ? mBlendMethod : BlendMethod::Normal);
     task->setDrawDepth(drawDepth);
     image->geometry.draw(task, &mGpuBuffer, RenderUpdateFlag::Image);
 
@@ -1262,6 +1313,14 @@ bool GlRenderer::renderShape(RenderData data)
 {
     auto shape = static_cast<GlShape*>(data);
     if (currentPass()->isEmpty() || (!shape->valid.fill && !shape->valid.stroke)) return true;
+    if (mPartialDraw || restoreBounds) {
+        // A paint hidden during recovery needs precise bounds when shown.
+        if (restoreBounds || shape->box == shape->geometry.viewport) {
+            shape->box = shape->geometry.bounds();
+            shape->box.intersect(shape->geometry.viewport);
+        }
+        if (culled(shape->box)) return true;
+    }
 
     auto bbox = shape->geometry.viewport;
     bbox.intersect(currentPass()->getViewport());
@@ -1309,6 +1368,7 @@ bool GlRenderer::renderShape(RenderData data)
 void GlRenderer::dispose(RenderData data)
 {
     auto drawable = static_cast<GlDrawable*>(data);
+    if (!mFullDraw) dirty(drawable, false);
     drawable->destroy(*this);
     delete (drawable);
 }
@@ -1324,7 +1384,13 @@ RenderData GlRenderer::prepare(RenderSurface* surface, RenderData data, const Ma
 
     auto cacheStale = image->texId && (image->stamp != textures.stamp);
     if (cacheStale) flags |= RenderUpdateFlag::Image;
-    if (image->prepare(flags, {float(this->surface.w), float(this->surface.h)}, opacity, false)) return image;
+    if (image->prepare(flags, {float(this->surface.w), float(this->surface.h)}, opacity, false)) {
+        if (opacity == 0) {
+            if (mFullDraw) image->box = {};
+            else dirty(image, false);
+        }
+        return image;
+    }
 
     if (cacheStale || image->texId == 0 || image->surface != surface || image->filter != filter) {
         image->destroy(*this);
@@ -1342,10 +1408,16 @@ RenderData GlRenderer::prepare(RenderSurface* surface, RenderData data, const Ma
         image->geometry.tesselateImage(surface);
     }
 
+    // clipped scenes pass the clip flag with every update, unchanged clippers keep the pixels within the same viewport
+    auto retained = (flags == RenderUpdateFlag::Clip && _sameClips(image->clips, clips));
     if (flags & RenderUpdateFlag::Clip) image->clips = clips;
 
     image->geometry.viewport = vport;
     image->opacity = opacity;
+
+    // The viewport safely covers the paint while bounds tracking is skipped.
+    if (mFullDraw) image->box = image->geometry.viewport;
+    else dirty(image, true, retained);
 
     return image;
 }
@@ -1359,28 +1431,41 @@ RenderData GlRenderer::prepare(const RenderShape& rshape, RenderData data, const
         flags = RenderUpdateFlag::All;
     }
 
-    if (shape->prepare(flags, {float(surface.w), float(surface.h)}, opacity, clipper)) return shape;
+    if (shape->prepare(flags, {float(surface.w), float(surface.h)}, opacity, clipper)) {
+        if (opacity == 0 && !clipper) {
+            if (mFullDraw) shape->box = {};
+            else dirty(shape, false);
+        }
+        return shape;
+    }
 
     if (flags & RenderUpdateFlag::Path) shape->geometry = GlGeometry();
 
     shape->geometry.transform(transform);
     shape->geometry.viewport = vport;
 
-    auto updateStroke = (flags & RenderUpdateFlag::Stroke) && rshape.stroke && std::isfinite(rshape.strokeWidth()) && !tvg::zero(rshape.strokeWidth()) && shape->geometry.optStrokePath.empty();
-    auto updatePath = (flags & (RenderUpdateFlag::Path | RenderUpdateFlag::Transform)) || updateStroke;
+    // TODO: rebuild thin fills and their opacity multiplier when stroke width changes from nonzero to zero?
 
-    if (updatePath) {
-        shape->geometry.prepare(rshape);
-        shape->valid.fill = false;
-        if (shape->geometry.tesselateShape(*(shape->rshape), shape->multiplier)) {
-            shape->valid.fill = true;
-        }
-        shape->valid.stroke = shape->geometry.tesselateStroke(*(shape->rshape));
+    auto update = (flags & (RenderUpdateFlag::Path | RenderUpdateFlag::Transform)) ||
+        // prepare the stroke path when a stroke becomes visible without a path or transform change.
+        ((flags & RenderUpdateFlag::Stroke) && rshape.stroke && std::isfinite(rshape.strokeWidth()) && !tvg::zero(rshape.strokeWidth()) && shape->geometry.optStrokePath.empty());
+
+    if (update) {
+        shape->valid.fill = shape->geometry.tesselateShape(rshape, shape->multiplier);
+    }
+    if (update || (flags & RenderUpdateFlag::Stroke)) {
+        shape->valid.stroke = shape->geometry.tesselateStroke(rshape);
     }
 
     shape->opacity = float(opacity) * shape->multiplier;
 
+    // clipped scenes pass the clip flag with every update, unchanged clippers keep the pixels within the same viewport
+    auto retained = (flags == RenderUpdateFlag::Clip && _sameClips(shape->clips, clips));
     if (flags & RenderUpdateFlag::Clip) shape->clips = clips;
+
+    // Hidden paints may become visible without another geometry update.
+    if (mFullDraw) shape->box = shape->geometry.viewport;
+    else dirty(shape, true, retained);
 
     return shape;
 }
@@ -1401,18 +1486,29 @@ bool GlRenderer::postUpdate()
 }
 
 
-void GlRenderer::damage(TVG_UNUSED RenderData rd, TVG_UNUSED const RenderRegion& region)
+void GlRenderer::damage(RenderData rd, const RenderRegion& region)
 {
-    //TODO
+    auto drawable = static_cast<GlDrawable*>(rd);
+    if (mFullDraw || mDirtyRegion.deactivated() || (drawable && drawable->opacity == 0)) return;
+    mDirtyRegion.add(region);
 }
 
 
-bool GlRenderer::partial(bool disable)
+bool GlRenderer::partial(TVG_UNUSED bool disable)
 {
-    //TODO
-    return false;
+    return mDirtyRegion.deactivate(disable);
 }
 
+uint32_t GlRenderer::dirtyRegions() const
+{
+    return 1;
+}
+
+Result GlRenderer::dirtyRegions(Region* regions, TVG_UNUSED uint32_t cnt) const
+{
+    *regions = {0, 0, int32_t(surface.w), int32_t(surface.h)};
+    return Result::Success;
+}
 
 bool GlRenderer::intersectsShape(RenderData data, TVG_UNUSED const RenderRegion& region)
 {
@@ -1462,7 +1558,7 @@ bool GlRenderer::term()
 }
 
 
-GlRenderer* GlRenderer::gen(TVG_UNUSED uint32_t threads, TVG_UNUSED EngineOption op)
+GlRenderer* GlRenderer::gen(TVG_UNUSED uint32_t threads, EngineOption op)
 {
     //initialize engine
     _rendererMtx.lock();
@@ -1477,5 +1573,7 @@ GlRenderer* GlRenderer::gen(TVG_UNUSED uint32_t threads, TVG_UNUSED EngineOption
     ++_rendererCnt;
     _rendererMtx.unlock();
 
-    return new GlRenderer;
+    auto renderer = new GlRenderer;
+    renderer->mDirtyRegion.support = (op == EngineOption::Default || (op & EngineOption::SmartRender));
+    return renderer;
 }
